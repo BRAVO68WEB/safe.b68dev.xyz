@@ -143,8 +143,8 @@ li[data-action="page-ellipsis"] {
 
   *[data-action$="-help"],
   .table *[data-action],
-  .column.bulk-operations *[data-action],
-  .column.exclusive-operations *[data-action] {
+  .bulk-operations *[data-action],
+  .exclusive-operations *[data-action] {
     cursor: pointer
   }
 }
@@ -253,6 +253,45 @@ li[data-action="page-ellipsis"] {
 }
 
 /** Bulk operations bar **/
+
+.uploads-toolbar {
+  align-items: center;
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  margin-bottom: 0.75rem;
+
+  .toolbar-group {
+    align-items: center;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem
+  }
+
+  .toolbar-group.left {
+    justify-content: flex-start
+  }
+
+  .toolbar-group.center {
+    justify-content: center
+  }
+
+  .toolbar-group.right {
+    justify-content: flex-end
+  }
+}
+
+@media screen and (width <= 768px) {
+  .uploads-toolbar {
+    grid-template-columns: 1fr;
+
+    .toolbar-group.left,
+    .toolbar-group.center,
+    .toolbar-group.right {
+      justify-content: center
+    }
+  }
+}
 
 .bulk-operations,
 .exclusive-operations {

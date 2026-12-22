@@ -83,6 +83,8 @@ routes.post(
   [auth.requireUser, utils.assertJSON],
   upload.bulkDelete,
 );
+routes.post("/upload/regeneratethumbs", auth.requireUser, upload.regenerateMissingThumbs);
+routes.get("/upload/regeneratethumbs", auth.requireUser, upload.regenerateMissingThumbsStatus);
 
 routes.get("/albums", auth.requireUser, albums.list);
 routes.get("/albums/:page", auth.requireUser, albums.list);

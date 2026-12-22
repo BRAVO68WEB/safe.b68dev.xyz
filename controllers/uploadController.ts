@@ -1,5 +1,6 @@
 import blake3 = require('blake3')
 import contentDisposition = require('content-disposition')
+import fs = require('fs')
 import jetpack = require('fs-jetpack')
 import parseDuration = require('parse-duration')
 import path = require('path')
@@ -45,6 +46,8 @@ interface UploadSelf {
   sendUploadResponse: (req: any, res: any, stored: any[]) => Promise<any>
   delete: (req: any, res: any) => Promise<any>
   bulkDelete: (req: any, res: any) => Promise<any>
+  regenerateMissingThumbs: (req: any, res: any) => Promise<any>
+  regenerateMissingThumbsStatus: (req: any, res: any) => Promise<any>
   list: (req: any, res: any) => Promise<any>
   get: (req: any, res: any) => Promise<any>
 }
@@ -1734,6 +1737,184 @@ self.get = async (req: any, res: any): Promise<any> => {
   }
 
   return res.json({ success: true, file })
+}
+
+interface ThumbRegenStatus {
+  running: boolean
+  startedAt: number | null
+  finishedAt: number | null
+  images: number
+  missing: number
+  generated: number
+  failed: number
+  exists: number
+  processed: number
+  error: string | null
+}
+
+const idleThumbRegen = (): ThumbRegenStatus => ({
+  running: false,
+  startedAt: null,
+  finishedAt: null,
+  images: 0,
+  missing: 0,
+  generated: 0,
+  failed: 0,
+  exists: 0,
+  processed: 0,
+  error: null
+})
+
+let thumbRegenStatus: ThumbRegenStatus = idleThumbRegen()
+
+const thumbRegenSnapshot = (): ThumbRegenStatus => ({
+  running: thumbRegenStatus.running,
+  startedAt: thumbRegenStatus.startedAt,
+  finishedAt: thumbRegenStatus.finishedAt,
+  images: thumbRegenStatus.images,
+  missing: thumbRegenStatus.missing,
+  generated: thumbRegenStatus.generated,
+  failed: thumbRegenStatus.failed,
+  exists: thumbRegenStatus.exists,
+  processed: thumbRegenStatus.processed,
+  error: thumbRegenStatus.error
+})
+
+const assertCanRegenerateThumbs = (req: any): void => {
+  if (!perms.is(req.locals.user, 'moderator')) {
+    throw new ClientError('Only moderators can regenerate thumbnails.', { statusCode: 403 })
+  }
+
+  const thumbsConfig = config.uploads && config.uploads.generateThumbs
+  if (!thumbsConfig || !thumbsConfig.image) {
+    throw new ClientError('Image thumbnail generation is disabled.', { statusCode: 400 })
+  }
+}
+
+// Real thumb files only. Placeholder symlinks count as missing.
+const listRealThumbFiles = async (): Promise<Set<string>> => {
+  const real = new Set<string>()
+  let entries: fs.Dirent[]
+  try {
+    entries = await fs.promises.readdir(paths.thumbs, { withFileTypes: true })
+  } catch (error: any) {
+    if (error && error.code === 'ENOENT') return real
+    throw error
+  }
+
+  for (const entry of entries) {
+    if (!entry || entry.name.startsWith('.')) continue
+    if (!entry.isFile()) continue
+    real.add(entry.name)
+  }
+
+  return real
+}
+
+const runRegenerateMissingThumbs = async (): Promise<void> => {
+  const generatedNames: string[] = []
+
+  try {
+    const rows: any[] = await utils.db.table('files').select('name')
+    const realThumbs = await listRealThumbFiles()
+    const seen = new Set<string>()
+    const missing: Array<{ name: string, extname: string, filename: string }> = []
+    let images = 0
+    let exists = 0
+
+    for (const row of rows) {
+      if (!row || !row.name) continue
+      const extname = utils.extname(row.name).toLowerCase()
+      if (!(Constants.IMAGE_EXTS as readonly string[]).includes(extname)) continue
+      if (!utils.mayGenerateThumb(extname)) continue
+
+      images++
+      const thumbext = utils.isAnimatedThumb(extname) ? '.gif' : '.png'
+      const filename = row.name.slice(0, -extname.length) + thumbext
+      if (realThumbs.has(filename)) {
+        exists++
+        continue
+      }
+      if (seen.has(filename)) continue
+
+      seen.add(filename)
+      missing.push({ name: row.name, extname, filename })
+    }
+
+    thumbRegenStatus.images = images
+    thumbRegenStatus.exists = exists
+    thumbRegenStatus.missing = missing.length
+    logger.log(`Regenerating thumbnails for ${missing.length} image(s) missing one (${images} image(s) scanned).`)
+
+    for (const file of missing) {
+      const source = path.join(paths.uploads, file.name)
+      const sourceExists = await jetpack.existsAsync(source)
+      if (sourceExists !== 'file') {
+        thumbRegenStatus.failed++
+        thumbRegenStatus.processed++
+        logger.error(`[${file.name}]: regenerateMissingThumbs(): upload file is missing`)
+        continue
+      }
+
+      const generated = await utils.generateThumbs(file.name, file.extname, false)
+      const stat = await jetpack.inspectAsync(path.join(paths.thumbs, file.filename))
+      if (generated && stat && stat.type === 'file') {
+        thumbRegenStatus.generated++
+        generatedNames.push(file.name)
+      } else {
+        thumbRegenStatus.failed++
+      }
+      thumbRegenStatus.processed++
+    }
+
+    logger.log(`Thumbnail regeneration finished. Generated ${thumbRegenStatus.generated}, failed ${thumbRegenStatus.failed}, already existed ${thumbRegenStatus.exists}.`)
+
+    if (generatedNames.length && config.cloudflare && config.cloudflare.purgeCache) {
+      utils.purgeCloudflareCache(generatedNames, true, true).catch((error: any) => {
+        logger.error(error)
+      })
+    }
+  } catch (error: any) {
+    logger.error(error)
+    thumbRegenStatus.error = error && error.message
+      ? error.message
+      : 'Thumbnail regeneration failed.'
+  } finally {
+    thumbRegenStatus.finishedAt = Date.now()
+    thumbRegenStatus.running = false
+  }
+}
+
+self.regenerateMissingThumbs = async (req: any, res: any): Promise<any> => {
+  assertCanRegenerateThumbs(req)
+
+  if (thumbRegenStatus.running) {
+    return res.json({
+      success: true,
+      alreadyRunning: true,
+      ...thumbRegenSnapshot()
+    })
+  }
+
+  thumbRegenStatus = idleThumbRegen()
+  thumbRegenStatus.running = true
+  thumbRegenStatus.startedAt = Date.now()
+
+  runRegenerateMissingThumbs().catch((error: any) => {
+    logger.error(error)
+    thumbRegenStatus.running = false
+    thumbRegenStatus.finishedAt = Date.now()
+    thumbRegenStatus.error = error && error.message
+      ? error.message
+      : 'Thumbnail regeneration failed.'
+  })
+
+  return res.json({ success: true, ...thumbRegenSnapshot() })
+}
+
+self.regenerateMissingThumbsStatus = async (req: any, res: any): Promise<any> => {
+  assertCanRegenerateThumbs(req)
+  return res.json({ success: true, ...thumbRegenSnapshot() })
 }
 
 export = self
