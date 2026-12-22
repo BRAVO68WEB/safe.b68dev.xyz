@@ -105,6 +105,9 @@ const page = {
   audioExts: ['.flac', '.mp3', '.wav', '.wma'],
 
   isSomethingLoading: false,
+  thumbCacheBust: null,
+  thumbRegenBusy: false,
+  thumbRegenTimer: null,
   fadingIn: null,
 
   albumTitleMaxLength: 70,
@@ -368,6 +371,8 @@ page.domClick = event => {
       return page.deleteUpload(id)
     case 'add-selected-uploads-to-album':
       return page.addSelectedUploadsToAlbum()
+    case 'regenerate-thumbnails':
+      return page.regenerateThumbnails()
     case 'bulk-delete-uploads':
       return page.bulkDeleteUploads()
     case 'display-preview':
@@ -638,8 +643,8 @@ page.getUploads = (params = {}) => {
     `
 
     const controls = `
-      <div class="columns">
-        <div class="column exclusive-operations has-text-left">
+      <div class="uploads-toolbar">
+        <div class="toolbar-group left exclusive-operations">
           <a class="button is-small is-primary is-outlined" title="Toggle original names" data-action="toggle-original-names">
             <span class="icon">
               <i class="icon-exchange"></i>
@@ -647,7 +652,7 @@ page.getUploads = (params = {}) => {
             <span>Toggle original names</span>
           </a>
         </div>
-        <div class="column has-text-centered">
+        <div class="toolbar-group center">
           <a class="button is-small is-danger is-outlined" title="List view" data-action="view-list">
             <span class="icon">
               <i class="icon-th-list"></i>
@@ -659,7 +664,15 @@ page.getUploads = (params = {}) => {
             </span>
           </a>
         </div>
-        <div class="column bulk-operations has-text-right">
+        <div class="toolbar-group right bulk-operations">
+          ${params.all
+            ? `<a class="button is-small is-success is-outlined" title="Regenerate missing image thumbnails" data-action="regenerate-thumbnails">
+            <span class="icon">
+              <i class="icon-arrows-cw"></i>
+            </span>
+            <span>Regenerate Thumbnail</span>
+          </a>`
+            : ''}
           <a class="button is-small is-info is-outlined" title="Clear selection" data-action="clear-selection">
             <span class="icon">
               <i class="icon-cancel"></i>
@@ -705,6 +718,9 @@ page.getUploads = (params = {}) => {
       files[i].file = `${basedomain || window.location.origin}/${files[i].name}`
       if (files[i].thumb) {
         files[i].thumb = `${basedomain ? `${basedomain}/` : ''}${files[i].thumb}`
+        if (page.thumbCacheBust) {
+          files[i].thumb += `?t=${page.thumbCacheBust}`
+        }
       }
 
       // Determine types
@@ -1445,6 +1461,125 @@ page.deleteUpload = id => {
         autoPage: true
       }))
     }
+  })
+}
+
+page.thumbRegenProgressText = data => {
+  if (!data || !data.missing) return 'Looking for images without thumbnails.'
+  const missing = data.missing
+  const processed = data.processed || 0
+  return `Checked ${processed} of ${missing} missing image thumbnail${missing === 1 ? '' : 's'}.`
+}
+
+page.finishThumbRegen = data => {
+  page.thumbRegenBusy = false
+  if (page.thumbRegenTimer) {
+    clearTimeout(page.thumbRegenTimer)
+    page.thumbRegenTimer = null
+  }
+
+  if (data.error) {
+    return swal('An error occurred!', data.error, 'error')
+  }
+
+  const generated = data.generated || 0
+  const failed = data.failed || 0
+  let text
+  if (!data.images) {
+    text = 'No images were found.'
+  } else if (!data.missing) {
+    text = 'Every image already has a thumbnail.'
+  } else if (!generated) {
+    text = `Could not generate ${failed} missing thumbnail${failed === 1 ? '' : 's'}.`
+  } else if (failed) {
+    text = `Generated ${generated} missing thumbnail${generated === 1 ? '' : 's'}. ${failed} could not be generated.`
+  } else {
+    text = `Generated ${generated} missing thumbnail${generated === 1 ? '' : 's'}.`
+  }
+
+  swal('Thumbnails updated', text, failed ? 'warning' : 'success')
+
+  if (page.currentView === 'uploadsAll') {
+    page.thumbCacheBust = Date.now()
+    page.getUploads(page.views.uploadsAll)
+  }
+}
+
+page.pollThumbRegen = () => {
+  axios.get('api/upload/regeneratethumbs').then(response => {
+    const data = response && response.data
+    if (!data || data.success === false) {
+      page.thumbRegenBusy = false
+      const description = data && data.description
+        ? data.description
+        : 'Unable to regenerate thumbnails.'
+      if (description === 'No token provided') return page.verifyToken(page.token)
+      return swal('An error occurred!', description, 'error')
+    }
+
+    if (data.running) {
+      const textNode = document.querySelector('.swal-text')
+      if (textNode) textNode.textContent = page.thumbRegenProgressText(data)
+      page.thumbRegenTimer = setTimeout(page.pollThumbRegen, 1000)
+      return
+    }
+
+    page.finishThumbRegen(data)
+  }).catch(error => {
+    page.thumbRegenBusy = false
+    page.onAxiosError(error)
+  })
+}
+
+page.regenerateThumbnails = () => {
+  if (page.currentView !== 'uploadsAll') return
+  if (page.thumbRegenBusy) return
+  page.thumbRegenBusy = true
+
+  swal({
+    title: 'Regenerate thumbnails?',
+    text: 'This creates thumbnails for images that do not have one. Existing thumbnails stay as they are.',
+    icon: 'info',
+    buttons: {
+      cancel: true,
+      confirm: {
+        text: 'Regenerate',
+        closeModal: false
+      }
+    }
+  }).then(proceed => {
+    if (!proceed) {
+      page.thumbRegenBusy = false
+      return
+    }
+
+    swal({
+      title: 'Regenerating thumbnails\u2026',
+      text: 'Looking for images without thumbnails.',
+      buttons: false,
+      closeOnClickOutside: false,
+      closeOnEsc: false
+    })
+
+    axios.post('api/upload/regeneratethumbs').then(response => {
+      if (!response) {
+        page.thumbRegenBusy = false
+        return
+      }
+
+      if (response.data.success === false) {
+        page.thumbRegenBusy = false
+        if (response.data.description === 'No token provided') {
+          return page.verifyToken(page.token)
+        }
+        return swal('An error occurred!', response.data.description, 'error')
+      }
+
+      page.pollThumbRegen()
+    }).catch(error => {
+      page.thumbRegenBusy = false
+      page.onAxiosError(error)
+    })
   })
 }
 
